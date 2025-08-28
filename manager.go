@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"encoding/json"
 	"fmt"
 	"log"
 	"os"
@@ -16,6 +15,8 @@ import (
 )
 
 var standardPath = "daemons"
+var standardMetadata = "__metadata.json"
+var standardTemplatePath = "template"
 var standardMainScript = "main.py"
 
 // --- Structs ---
@@ -24,16 +25,10 @@ type Log struct {
 	Message   string `json:"message"`
 }
 
-type PipelineMetadata struct {
-	Name   string `json:"name"`
-	ID     string `json:"id"`
-	Active bool   `json:"active"`
-}
-
 type Pipeline struct {
 	Name   string `json:"name"`
-	Logs   []Log  `json:"logs"`
 	Active bool   `json:"active"`
+	logs   []Log
 	cmd    *exec.Cmd
 }
 
@@ -70,13 +65,14 @@ func (pm *PipelineManager) LoadPipelinesFromDisk() error {
 	for _, entry := range entries {
 		if entry.IsDir() {
 			id := entry.Name()
-			pipeline, err := LoadState(id)
+			pipeline, err := LoadMetadata(id)
 			if err != nil {
 				log.Printf("Failed to load pipeline '%s': %v", id, err)
 				continue
 			}
 			pm.pipelines[id] = pipeline
 			if pipeline.Active {
+				pm.pipelines[id].Active = false // Reset active state
 				err = pm.Execute(id)
 				if err != nil {
 					log.Printf("Failed to execute pipeline '%s': %v", id, err)
@@ -97,20 +93,17 @@ func (pm *PipelineManager) CreatePipeline(processName string) error {
 		return fmt.Errorf("failed to create venv: %w", err)
 	}
 
-	pluginsPath := filepath.Join(processPath, "plugins")
-	_ = os.MkdirAll(pluginsPath, 0755)
-	initFile, _ := os.Create(filepath.Join(pluginsPath, "__init__.py"))
-	initFile.Close()
-
-	if err := copyFile(standardMainScript, filepath.Join(processPath, standardMainScript)); err != nil {
-		return fmt.Errorf("failed to copy main.py: %w", err)
+	log.Printf("Copying template files for '%s'...", processName)
+	//copy template dir into standard/<id>
+	if err := copyDir(standardTemplatePath, processPath); err != nil {
+		return fmt.Errorf("failed to copy template files: %w", err)
 	}
 
 	pm.mu.Lock()
-	pm.pipelines[processId] = &Pipeline{Name: processName, Logs: []Log{}, Active: false, cmd: nil}
+	pm.pipelines[processId] = &Pipeline{Name: processName, logs: []Log{}, Active: false, cmd: nil}
 	pm.mu.Unlock()
 
-	err := SaveState(pm.pipelines[processId], processId)
+	err := SaveMetadata(pm.pipelines[processId], processId)
 	if err != nil {
 		return fmt.Errorf("failed to save pipeline state: %w", err)
 	}
@@ -149,20 +142,22 @@ func (pm *PipelineManager) Execute(id string) error {
 	p.Active = true
 	pm.mu.Unlock() // Unlock early so scanners can lock
 
+	SaveMetadata(p, id)
+
 	stdout, _ := cmd.StdoutPipe()
 	stderr, _ := cmd.StderrPipe()
 
 	go func() {
 		scanner := bufio.NewScanner(stdout)
 		for scanner.Scan() {
+			text := scanner.Text()
 			pm.mu.Lock()
 			p := pm.pipelines[id]
-			p.Logs = append(p.Logs, Log{
+			p.logs = append(p.logs, Log{
 				Timestamp: time.Now().Unix(),
-				Message:   scanner.Text(),
+				Message:   text,
 			})
 			pm.mu.Unlock()
-
 		}
 	}()
 	go func() {
@@ -216,7 +211,7 @@ func (pm *PipelineManager) Stop(id string) error {
 
 	p.Active = false
 	p.cmd = nil
-	SaveState(p, id)
+	SaveMetadata(p, id)
 
 	return nil
 }
@@ -228,26 +223,15 @@ func (pm *PipelineManager) Status() (map[string]*Pipeline, error) {
 	return pm.pipelines, nil
 }
 
-func SaveState(p *Pipeline, id string) error {
-	metadata := PipelineMetadata{Name: p.Name, ID: id, Active: p.Active}
-	metadataJSON, _ := json.MarshalIndent(metadata, "", "  ")
-	return makeFile(string(metadataJSON), filepath.Join(standardPath, id, "metadata.json"))
+func LoadMetadata(id string) (*Pipeline, error) {
+	var p Pipeline
+	err := loadJSON(filepath.Join(standardPath, id, standardMetadata), &p)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load pipeline metadata: %w", err)
+	}
+	return &p, nil
 }
 
-func LoadState(id string) (*Pipeline, error) {
-	var metadata PipelineMetadata
-	metadataJSON, err := os.ReadFile(filepath.Join(standardPath, id, "metadata.json"))
-	if err != nil {
-		return nil, fmt.Errorf("failed to read metadata.json: %w", err)
-	}
-	if err := json.Unmarshal(metadataJSON, &metadata); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal metadata.json: %w", err)
-	}
-
-	return &Pipeline{
-		Name:   metadata.Name,
-		Logs:   []Log{},
-		Active: metadata.Active,
-		cmd:    nil,
-	}, nil
+func SaveMetadata(p *Pipeline, id string) error {
+	return saveJSON(p, filepath.Join(standardPath, id, standardMetadata))
 }
