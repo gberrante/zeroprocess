@@ -223,6 +223,31 @@ func (pm *PipelineManager) Status() (map[string]*Pipeline, error) {
 	return pm.pipelines, nil
 }
 
+func (pm *PipelineManager) Delete(id string) error {
+	pm.mu.Lock()
+	p, exists := pm.pipelines[id]
+	if !exists {
+		pm.mu.Unlock()
+		return fmt.Errorf("pipeline with ID %s does not exist", id)
+	}
+	if p.Active {
+		pm.mu.Unlock()
+		return fmt.Errorf("cannot delete active pipeline with ID %s", id)
+	}
+	delete(pm.pipelines, id)
+	pm.mu.Unlock()
+
+	processPath := filepath.Join(standardPath, id)
+	if err := os.RemoveAll(processPath); err != nil {
+		return fmt.Errorf("failed to delete pipeline directory: %w", err)
+	}
+
+	log.Printf("Successfully deleted pipeline with ID %s", id)
+	return nil
+}
+
+// --- Helper Functions ---
+
 func LoadMetadata(id string) (*Pipeline, error) {
 	var p Pipeline
 	err := loadJSON(filepath.Join(standardPath, id, standardMetadata), &p)
